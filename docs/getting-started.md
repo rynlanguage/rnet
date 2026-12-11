@@ -24,7 +24,7 @@ dependencies:
 
 ## Guides
 
-- **TCP & UDP** (`tcp-udp.md`)
-- **TLS & HTTPS** (`tls-https.md`)
-- **HTTP & Router** (`http-router.md`)
-- **WebSocket** (`websocket.md`)
+- [TCP & UDP](docs/tcp-udp.md)
+- [TLS & HTTPS](docs/tls-https.md)
+- [HTTP & Router](docs/http-router.md)
+- [WebSocket](docs/websocket.md)
