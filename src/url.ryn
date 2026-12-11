@@ -1,0 +1,176 @@
+// URL parser for rnet (supports http:// and https:// with host, port, path, and query).
+
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub query: String,
+}
+
+fun to_lower_ascii(s: String) -> String {
+    mut out := String("")
+    mut i: u64 = 0
+    n := s.len()
+    while i < n {
+        b := s.byte_at(i)
+        when b >= 65 && b <= 90 {
+            out.push(char_from_u32((b + 32) as u32))
+        } else {
+            out.push(char_from_u32(b as u32))
+        }
+        i += 1
+    }
+    return out
+}
+
+extend Url {
+    pub fun parse(raw_in: String) -> Result<Url, String> {
+        raw := raw_in.trim()
+        when raw.is_empty() {
+            return Result::Err(String("empty URL"))
+        }
+
+        mut scheme := String("http")
+        mut rest := raw.clone()
+        mut scheme_end: i64 = -1
+        mut i: u64 = 0
+        while i + 2 < raw.len() {
+            when raw.slice(i, i + 3) == "://" {
+                scheme_end = i as i64
+                break
+            }
+            i += 1
+        }
+        when scheme_end >= 0 {
+            pos := scheme_end as u64
+            scheme = to_lower_ascii(raw.slice(0, pos))
+            rest = raw.slice(pos + 3, raw.len())
+        }
+
+        when scheme != "http" && scheme != "https" {
+            return Result::Err("unsupported URL scheme: {scheme}")
+        }
+
+        mut slash_pos: i64 = -1
+        i = 0
+        while i < rest.len() {
+            when rest.byte_at(i) == 47 || rest.byte_at(i) == 63 {
+                slash_pos = i as i64
+                break
+            }
+            i += 1
+        }
+
+        mut authority := rest.clone()
+        mut path_and_query := String("/")
+        when slash_pos >= 0 {
+            p := slash_pos as u64
+            authority = rest.slice(0, p)
+            tail := rest.slice(p, rest.len())
+            when tail.byte_at(0) == 63 {
+                path_and_query = String("/")
+                path_and_query.append(tail)
+            } else {
+                path_and_query = tail
+            }
+        }
+
+        when authority.is_empty() {
+            return Result::Err(String("missing host in URL"))
+        }
+
+        mut host := authority.clone()
+        mut port: u16 = when scheme == "https" { 443 as u16 } else { 80 as u16 }
+
+        mut colon_pos: i64 = -1
+        i = 0
+        while i < authority.len() {
+            when authority.byte_at(i) == 58 {
+                colon_pos = i as i64
+            }
+            i += 1
+        }
+        when colon_pos >= 0 {
+            cp := colon_pos as u64
+            host = authority.slice(0, cp)
+            port_str := authority.slice(cp + 1, authority.len())
+            parsed := port_str.try_to_i32()
+            when parsed.is_none() {
+                return Result::Err("invalid port in URL: {port_str}")
+            }
+            pv := parsed.unwrap()
+            when pv <= 0 || pv > 65535 {
+                return Result::Err("port out of range: {pv}")
+            }
+            port = pv as u16
+        }
+
+        mut path := path_and_query.clone()
+        mut query := String("")
+        mut q_pos: i64 = -1
+        i = 0
+        while i < path_and_query.len() {
+            when path_and_query.byte_at(i) == 63 {
+                q_pos = i as i64
+                break
+            }
+            i += 1
+        }
+        when q_pos >= 0 {
+            qp := q_pos as u64
+            path = path_and_query.slice(0, qp)
+            when path.is_empty() {
+                path = String("/")
+            }
+            query = path_and_query.slice(qp + 1, path_and_query.len())
+        }
+
+        return Result::Ok(Url {
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            query: query,
+        })
+    }
+
+    pub fun is_https(self) -> bool {
+        return self.scheme == "https"
+    }
+
+    pub fun authority(self) -> String {
+        mut out := self.host.clone()
+        out.push(':')
+        out.append(String(self.port))
+        return out
+    }
+
+    pub fun request_target(self) -> String {
+        when self.query.is_empty() {
+            return self.path.clone()
+        }
+        mut out := self.path.clone()
+        out.push('?')
+        out.append(self.query.clone())
+        return out
+    }
+}
+
+#[test]
+fun test_url_parse() {
+    u1 := Url::parse("https://api.example.com/v1/users?active=true").unwrap()
+    assert(u1.is_https())
+    assert(u1.host == "api.example.com")
+    assert(u1.port == (443 as u16))
+    assert(u1.path == "/v1/users")
+    assert(u1.query == "active=true")
+    assert(u1.request_target() == "/v1/users?active=true")
+
+    u2 := Url::parse("http://127.0.0.1:8080/health").unwrap()
+    assert(!u2.is_https())
+    assert(u2.host == "127.0.0.1")
+    assert(u2.port == (8080 as u16))
+    assert(u2.path == "/health")
+    assert(u2.query.is_empty())
+}

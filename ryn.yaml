@@ -1,0 +1,6 @@
+name: rnet
+version: 0.2.0
+owner: v3nn7
+dependencies: {}
+build:
+  optimize: speed

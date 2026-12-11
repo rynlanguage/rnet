@@ -1,0 +1,483 @@
+// HTTP/1.1 & HTTPS client and HTTP/1.1 server for rnet (`rnet::http`).
+
+use std::net
+use rnet::url
+use rnet::https
+
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub version: String,
+    pub headers: Vec<Header>,
+    pub body: String,
+}
+
+pub struct Response {
+    pub status: i32,
+    pub reason: String,
+    pub headers: Vec<Header>,
+    pub body: String,
+}
+
+pub struct HttpServer {
+    pub listener: net::TcpListener,
+}
+
+pub struct HttpExchange {
+    pub req: Request,
+    pub stream: net::TcpStream,
+}
+
+fun to_lower(s: String) -> String {
+    mut out := String("")
+    mut i: u64 = 0
+    while i < s.len() {
+        b := s.byte_at(i)
+        when b >= 65 && b <= 90 {
+            out.push(char_from_u32((b + 32) as u32))
+        } else {
+            out.push(char_from_u32(b as u32))
+        }
+        i += 1
+    }
+    return out
+}
+
+fun find_head_pos(raw: String) -> i64 {
+    mut i: u64 = 0
+    n := raw.len()
+    while i + 3 < n {
+        when raw.slice(i, i + 4) == "\r\n\r\n" {
+            return i as i64
+        }
+        i += 1
+    }
+    i = 0
+    while i + 1 < n {
+        when raw.slice(i, i + 2) == "\n\n" {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1 as i64
+}
+
+fun find_head_sep(raw: String, pos: u64) -> u64 {
+    when pos + 3 < raw.len() && raw.slice(pos, pos + 4) == "\r\n\r\n" {
+        return 4 as u64
+    }
+    return 2 as u64
+}
+
+fun parse_headers_lines(lines: Vec<String>, start_idx: u64) -> Vec<Header> {
+    mut out := Vec<Header>()
+    mut i := start_idx
+    while i < lines.len() {
+        line := lines[i].trim()
+        when !line.is_empty() {
+            mut colon: i64 = -1
+            mut j: u64 = 0
+            while j < line.len() {
+                when line.byte_at(j) == 58 {
+                    colon = j as i64
+                    break
+                }
+                j += 1
+            }
+            when colon > 0 {
+                cpos := colon as u64
+                name := line.slice(0, cpos).trim()
+                val := line.slice(cpos + 1, line.len()).trim()
+                out.push(Header { name: name, value: val })
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+extend Request {
+    pub fun header(self, name: str) -> String {
+        t := to_lower(String(name))
+        mut i: u64 = 0
+        while i < self.headers.len() {
+            when to_lower(self.headers[i].name.clone()) == t {
+                return self.headers[i].value.clone()
+            }
+            i += 1
+        }
+        return String("")
+    }
+
+    pub fun query_param(self, key: str) -> String {
+        when self.query.is_empty() { return String("") }
+        pairs := self.query.split("&")
+        mut i: u64 = 0
+        while i < pairs.len() {
+            pair := pairs[i]
+            mut eq: i64 = -1
+            mut j: u64 = 0
+            while j < pair.len() {
+                when pair.byte_at(j) == 61 {
+                    eq = j as i64
+                    break
+                }
+                j += 1
+            }
+            when eq >= 0 {
+                ep := eq as u64
+                k := pair.slice(0, ep)
+                when k == key {
+                    return pair.slice(ep + 1, pair.len())
+                }
+            }
+            i += 1
+        }
+        return String("")
+    }
+}
+
+pub fun parse_request(raw: String) -> Result<Request, String> {
+    split_at := find_head_pos(raw.clone())
+    mut head := raw.clone()
+    mut body := String("")
+    when split_at >= 0 {
+        pos := split_at as u64
+        sep_len := find_head_sep(raw.clone(), pos)
+        head = raw.slice(0, pos)
+        body = raw.slice(pos + sep_len, raw.len())
+    }
+    lines := head.split("\n")
+    when lines.len() == (0 as u64) {
+        return Result::Err(String("empty HTTP request"))
+    }
+    first := lines[0].trim()
+    parts := first.split(" ")
+    when parts.len() < (2 as u64) {
+        return Result::Err(String("malformed HTTP request line"))
+    }
+    method := parts[0].trim()
+    target := parts[1].trim()
+    version := when parts.len() >= (3 as u64) { parts[2].trim() } else { String("HTTP/1.1") }
+
+    mut path := target.clone()
+    mut query := String("")
+    mut qpos: i64 = -1
+    mut i: u64 = 0
+    while i < target.len() {
+        when target.byte_at(i) == 63 {
+            qpos = i as i64
+            break
+        }
+        i += 1
+    }
+    when qpos >= 0 {
+        qp := qpos as u64
+        path = target.slice(0, qp)
+        query = target.slice(qp + 1, target.len())
+    }
+
+    headers := parse_headers_lines(lines, 1 as u64)
+    return Result::Ok(Request {
+        method: method,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+fun default_reason(status: i32) -> String {
+    when status == 200 { return String("OK") }
+    when status == 201 { return String("Created") }
+    when status == 204 { return String("No Content") }
+    when status == 301 { return String("Moved Permanently") }
+    when status == 302 { return String("Found") }
+    when status == 400 { return String("Bad Request") }
+    when status == 401 { return String("Unauthorized") }
+    when status == 403 { return String("Forbidden") }
+    when status == 404 { return String("Not Found") }
+    when status == 500 { return String("Internal Server Error") }
+    return String("OK")
+}
+
+extend Response {
+    pub fun ok(self) -> bool {
+        return self.status >= 200 && self.status < 300
+    }
+
+    pub fun header(self, name: str) -> String {
+        t := to_lower(String(name))
+        mut i: u64 = 0
+        while i < self.headers.len() {
+            when to_lower(self.headers[i].name.clone()) == t {
+                return self.headers[i].value.clone()
+            }
+            i += 1
+        }
+        return String("")
+    }
+
+    pub fun text(status: i32, body: str) -> Response {
+        mut hdrs := Vec<Header>()
+        hdrs.push(Header { name: String("Content-Type"), value: String("text/plain; charset=utf-8") })
+        return Response {
+            status: status,
+            reason: default_reason(status),
+            headers: hdrs,
+            body: String(body),
+        }
+    }
+
+    pub fun html(status: i32, body: str) -> Response {
+        mut hdrs := Vec<Header>()
+        hdrs.push(Header { name: String("Content-Type"), value: String("text/html; charset=utf-8") })
+        return Response {
+            status: status,
+            reason: default_reason(status),
+            headers: hdrs,
+            body: String(body),
+        }
+    }
+
+    pub fun json(status: i32, body: str) -> Response {
+        mut hdrs := Vec<Header>()
+        hdrs.push(Header { name: String("Content-Type"), value: String("application/json; charset=utf-8") })
+        return Response {
+            status: status,
+            reason: default_reason(status),
+            headers: hdrs,
+            body: String(body),
+        }
+    }
+
+    pub fun not_found() -> Response {
+        return Response::text(404, "404 Not Found")
+    }
+
+    pub fun add_header(mut self, name: String, value: String) {
+        self.headers.push(Header { name: name, value: value })
+    }
+
+    pub fun to_wire(self) -> String {
+        mut out := String("HTTP/1.1 ")
+        out.append(String(self.status))
+        out.push(' ')
+        out.append(self.reason.clone())
+        out.append("\r\n")
+        mut has_len := false
+        mut has_conn := false
+        mut i: u64 = 0
+        while i < self.headers.len() {
+            low := to_lower(self.headers[i].name.clone())
+            when low == "content-length" { has_len = true }
+            when low == "connection" { has_conn = true }
+            out.append(self.headers[i].name.clone())
+            out.append(": ")
+            out.append(self.headers[i].value.clone())
+            out.append("\r\n")
+            i += 1
+        }
+        when !has_len {
+            out.append("Content-Length: ")
+            out.append(String(self.body.len()))
+            out.append("\r\n")
+        }
+        when !has_conn {
+            out.append("Connection: close\r\n")
+        }
+        out.append("\r\n")
+        out.append(self.body.clone())
+        return out
+    }
+}
+
+pub fun parse_response(raw: String) -> Result<Response, String> {
+    split_at := find_head_pos(raw.clone())
+    mut head := raw.clone()
+    mut body := String("")
+    when split_at >= 0 {
+        pos := split_at as u64
+        sep_len := find_head_sep(raw.clone(), pos)
+        head = raw.slice(0, pos)
+        body = raw.slice(pos + sep_len, raw.len())
+    }
+    lines := head.split("\n")
+    mut status: i32 = 0
+    mut reason := String("")
+    when lines.len() > (0 as u64) {
+        parts := lines[0].trim().split(" ")
+        when parts.len() >= (2 as u64) {
+            parsed := parts[1].trim().try_to_i32()
+            when parsed.is_some() {
+                status = parsed.unwrap()
+            }
+        }
+        when parts.len() >= (3 as u64) {
+            reason = parts[2].trim()
+        }
+    }
+    when status == 0 {
+        return Result::Err(String("invalid HTTP response status"))
+    }
+    headers := parse_headers_lines(lines, 1 as u64)
+    return Result::Ok(Response {
+        status: status,
+        reason: reason,
+        headers: headers,
+        body: body,
+    })
+}
+
+fun build_headers_block(headers: Vec<Header>) -> String {
+    mut out := String("")
+    mut i: u64 = 0
+    while i < headers.len() {
+        out.append(headers[i].name.clone())
+        out.append(": ")
+        out.append(headers[i].value.clone())
+        out.append("\r\n")
+        i += 1
+    }
+    return out
+}
+
+pub fun request(method: str, raw_url: str, headers: Vec<Header>, body: str) -> Result<Response, String> {
+    parsed_res := url::Url::parse(String(raw_url))
+    when parsed_res.is_err() {
+        return Result::Err(parsed_res.unwrap_err())
+    }
+    parsed := parsed_res.unwrap()
+
+    when parsed.is_https() {
+        hdrs_block := build_headers_block(headers)
+        res := https::send(String(method), String(raw_url), parsed, hdrs_block, String(body))
+        when !res.error.is_empty() {
+            return Result::Err(res.error)
+        }
+        return Result::Ok(Response {
+            status: res.status,
+            reason: default_reason(res.status),
+            headers: Vec<Header>(),
+            body: res.body,
+        })
+    }
+
+    mut stream := net::TcpStream::connect(parsed.authority())
+    when pointer_is_null(stream.handle) {
+        return Result::Err("failed to connect to {parsed.authority()}")
+    }
+    mut req := String(method)
+    req.push(' ')
+    req.append(parsed.request_target())
+    req.append(" HTTP/1.1\r\nHost: ")
+    req.append(parsed.host.clone())
+    req.append("\r\nConnection: close\r\n")
+    req.append(build_headers_block(headers))
+    body_str := String(body)
+    when !body_str.is_empty() {
+        req.append("Content-Length: ")
+        req.append(String(body_str.len()))
+        req.append("\r\n")
+    }
+    req.append("\r\n")
+    req.append(body_str)
+
+    when !stream.write_string(req) {
+        _ := stream.close()
+        return Result::Err(String("failed to send HTTP request"))
+    }
+    raw := stream.read()
+    _ := stream.close()
+    return parse_response(raw)
+}
+
+pub fun get(raw_url: str) -> Result<Response, String> {
+    return request("GET", raw_url, Vec<Header>(), "")
+}
+
+pub fun post(raw_url: str, content_type: str, body: str) -> Result<Response, String> {
+    mut hdrs := Vec<Header>()
+    hdrs.push(Header { name: String("Content-Type"), value: String(content_type) })
+    return request("POST", raw_url, hdrs, body)
+}
+
+extend HttpServer {
+    pub fun bind(address: str) -> HttpServer {
+        return HttpServer { listener: net::TcpListener::bind(address) }
+    }
+
+    pub fun bind_port(port: u16) -> HttpServer {
+        mut addr := String("0.0.0.0:")
+        addr.append(String(port))
+        return HttpServer { listener: net::TcpListener::bind(addr) }
+    }
+
+    pub fun ok(self) -> bool {
+        return !pointer_is_null(self.listener.handle)
+    }
+
+    pub fun accept(mut self) -> Option<HttpExchange> {
+        mut stream := self.listener.accept()
+        when pointer_is_null(stream.handle) {
+            return Option::None
+        }
+        raw := stream.read()
+        parsed := parse_request(raw)
+        when parsed.is_err() {
+            _ := stream.close()
+            return Option::None
+        }
+        return Option::Some(HttpExchange {
+            req: parsed.unwrap(),
+            stream: stream,
+        })
+    }
+
+    pub fun close(mut self) -> bool {
+        return self.listener.close()
+    }
+}
+
+extend HttpExchange {
+    pub fun reply(mut self, resp: Response) -> bool {
+        ok := self.stream.write_string(resp.to_wire())
+        _ := self.stream.close()
+        return ok
+    }
+}
+
+#[test]
+fun test_http_parse_and_wire() {
+    raw_req := String("GET /players?world=overworld HTTP/1.1\r\nHost: localhost\r\nX-Test: 123\r\n\r\n")
+    req := parse_request(raw_req).unwrap()
+    assert(req.method == "GET")
+    assert(req.path == "/players")
+    assert(req.query_param("world") == "overworld")
+    assert(req.header("x-test") == "123")
+
+    mut resp := Response::json(200, "{\"ok\":true}")
+    resp.add_header("X-Server", "rnet")
+    wire := resp.to_wire()
+    parsed := parse_response(wire).unwrap()
+    assert(parsed.ok())
+    assert(parsed.status == 200)
+    assert(parsed.header("x-server") == "rnet")
+    assert(parsed.body == "{\"ok\":true}")
+}
+
+#[test]
+fun test_https_live_winhttp() {
+    live := get("https://example.com")
+    assert(live.is_ok())
+    r := live.unwrap()
+    assert(r.status == 200)
+    assert(r.body.len() > (100 as u64))
+}

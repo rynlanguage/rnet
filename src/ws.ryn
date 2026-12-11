@@ -1,0 +1,459 @@
+// WebSocket client & RFC 6455 frame codec (`rnet::ws`) supporting both `ws://` and `wss://`.
+
+use std::net
+use std::rng
+use rnet::tls
+use rnet::http
+use rnet::url
+
+pub const OP_TEXT: u8 = 1
+pub const OP_BINARY: u8 = 2
+pub const OP_CLOSE: u8 = 8
+pub const OP_PING: u8 = 9
+pub const OP_PONG: u8 = 10
+
+pub struct WsMessage {
+    pub opcode: u8,
+    pub text: String,
+    pub data: Vec<u8>,
+}
+
+pub struct WsClient {
+    pub is_tls: bool,
+    pub tcp: net::TcpStream,
+    pub tls: tls::TlsStream,
+    pub connected: bool,
+}
+
+fun rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> ((32 as u32) - n))
+}
+
+// RFC 3174 SHA-1 for RFC 6455 Sec-WebSocket-Accept handshake.
+pub fun sha1(input: String) -> Vec<u8> {
+    mut bytes := Vec<u8>()
+    mut i: u64 = 0
+    while i < input.len() {
+        bytes.push(input.byte_at(i) as u8)
+        i += (1 as u64)
+    }
+    bit_len := (bytes.len() as u64) * (8 as u64)
+    bytes.push(128 as u8)
+    while (bytes.len() % (64 as u64)) != (56 as u64) {
+        bytes.push(0 as u8)
+    }
+    mut sh: i32 = 56
+    while sh >= 0 {
+        bytes.push(((bit_len >> (sh as u32)) & (255 as u64)) as u8)
+        sh -= 8
+    }
+
+    mut h0: u32 = 1732584193 as u32
+    mut h1: u32 = 4023233417 as u32
+    mut h2: u32 = 2562383102 as u32
+    mut h3: u32 = 271733878 as u32
+    mut h4: u32 = 3285377520 as u32
+
+    mut chunk: u64 = 0
+    while chunk < bytes.len() {
+        mut w := Vec<u32>()
+        mut t: u64 = 0
+        while t < (16 as u64) {
+            b0 := bytes[chunk + t * (4 as u64)] as u32
+            b1 := bytes[chunk + t * (4 as u64) + (1 as u64)] as u32
+            b2 := bytes[chunk + t * (4 as u64) + (2 as u64)] as u32
+            b3 := bytes[chunk + t * (4 as u64) + (3 as u64)] as u32
+            w.push((b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3)
+            t += (1 as u64)
+        }
+        while t < (80 as u64) {
+            v := w[t - (3 as u64)] ^ w[t - (8 as u64)] ^ w[t - (14 as u64)] ^ w[t - (16 as u64)]
+            w.push(rotl32(v, 1 as u32))
+            t += (1 as u64)
+        }
+
+        mut a := h0
+        mut b := h1
+        mut c := h2
+        mut d := h3
+        mut e := h4
+
+        t = 0
+        while t < (80 as u64) {
+            mut f: u32 = 0
+            mut k: u32 = 0
+            when t < (20 as u64) {
+                f = (b & c) | ((4294967295 as u32 ^ b) & d)
+                k = 1518500249 as u32
+            } else when t < (40 as u64) {
+                f = b ^ c ^ d
+                k = 1859775393 as u32
+            } else when t < (60 as u64) {
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708 as u32
+            } else {
+                f = b ^ c ^ d
+                k = 3395469782 as u32
+            }
+            temp := rotl32(a, 5 as u32) + f + e + k + w[t]
+            e = d
+            d = c
+            c = rotl32(b, 30 as u32)
+            b = a
+            a = temp
+            t += (1 as u64)
+        }
+
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        chunk += (64 as u64)
+    }
+
+    mut digest := Vec<u8>()
+    mut words := Vec<u32>()
+    words.push(h0) words.push(h1) words.push(h2) words.push(h3) words.push(h4)
+    mut wi: u64 = 0
+    while wi < (5 as u64) {
+        val := words[wi]
+        digest.push(((val >> (24 as u32)) & (255 as u32)) as u8)
+        digest.push(((val >> (16 as u32)) & (255 as u32)) as u8)
+        digest.push(((val >> (8 as u32)) & (255 as u32)) as u8)
+        digest.push((val & (255 as u32)) as u8)
+        wi += (1 as u64)
+    }
+    return digest
+}
+
+fun base64_char(idx: u32) -> char {
+    alpha := String("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    return char_from_u32(alpha.byte_at(idx as u64) as u32)
+}
+
+fun base64_encode_bytes(bytes: Vec<u8>) -> String {
+    mut out := String("")
+    n := bytes.len()
+    mut i: u64 = 0
+    while i < n {
+        b0 := bytes[i] as u32
+        has1 := (i + (1 as u64)) < n
+        has2 := (i + (2 as u64)) < n
+        b1 := when has1 { bytes[i + (1 as u64)] as u32 } else { 0 as u32 }
+        b2 := when has2 { bytes[i + (2 as u64)] as u32 } else { 0 as u32 }
+        triple := (b0 << (16 as u32)) | (b1 << (8 as u32)) | b2
+        out.push(base64_char((triple >> (18 as u32)) & (63 as u32)))
+        out.push(base64_char((triple >> (12 as u32)) & (63 as u32)))
+        when has1 {
+            out.push(base64_char((triple >> (6 as u32)) & (63 as u32)))
+        } else {
+            out.push('=')
+        }
+        when has2 {
+            out.push(base64_char(triple & (63 as u32)))
+        } else {
+            out.push('=')
+        }
+        i += (3 as u64)
+    }
+    return out
+}
+
+pub fun compute_accept(sec_key: String) -> String {
+    mut combined := sec_key.trim()
+    combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    digest := sha1(combined)
+    return base64_encode_bytes(digest)
+}
+
+// Server-side helper: validates a WebSocket upgrade request and builds the 101 Switching Protocols response.
+pub fun accept_handshake(req: &http::Request) -> Option<http::Response> {
+    key := req.header("sec-websocket-key")
+    when key.is_empty() {
+        return Option::None
+    }
+    accept := compute_accept(key)
+    mut resp := http::Response::text(101, "")
+    resp.reason = String("Switching Protocols")
+    resp.headers = Vec<http::Header>()
+    resp.add_header("Upgrade", "websocket")
+    resp.add_header("Connection", "Upgrade")
+    resp.add_header("Sec-WebSocket-Accept", accept)
+    return Option::Some(resp)
+}
+
+pub fun encode_frame(opcode: u8, payload: Vec<u8>, masked: bool) -> Vec<u8> {
+    mut frame := Vec<u8>()
+    frame.push((128 as u8) | (opcode & (15 as u8)))
+    plen := payload.len()
+    mask_bit := when masked { 128 as u8 } else { 0 as u8 }
+    when plen < (126 as u64) {
+        frame.push(mask_bit | (plen as u8))
+    } else when plen <= (65535 as u64) {
+        frame.push(mask_bit | (126 as u8))
+        frame.push(((plen >> (8 as u32)) & (255 as u64)) as u8)
+        frame.push((plen & (255 as u64)) as u8)
+    } else {
+        frame.push(mask_bit | (127 as u8))
+        mut sh: i32 = 56
+        while sh >= 0 {
+            frame.push(((plen >> (sh as u32)) & (255 as u64)) as u8)
+            sh -= 8
+        }
+    }
+
+    mut m0: u8 = 0
+    mut m1: u8 = 0
+    mut m2: u8 = 0
+    mut m3: u8 = 0
+    when masked {
+        mut r := rng::Rng::from_time()
+        k := r.next_u32()
+        m0 = ((k >> (24 as u32)) & (255 as u32)) as u8
+        m1 = ((k >> (16 as u32)) & (255 as u32)) as u8
+        m2 = ((k >> (8 as u32)) & (255 as u32)) as u8
+        m3 = (k & (255 as u32)) as u8
+        frame.push(m0) frame.push(m1) frame.push(m2) frame.push(m3)
+    }
+
+    mut i: u64 = 0
+    while i < plen {
+        mut b := payload[i]
+        when masked {
+            mod := i % (4 as u64)
+            mk := when mod == (0 as u64) { m0 } else when mod == (1 as u64) { m1 } else when mod == (2 as u64) { m2 } else { m3 }
+            b = b ^ mk
+        }
+        frame.push(b)
+        i += (1 as u64)
+    }
+    return frame
+}
+
+pub fun decode_frame(raw: Vec<u8>) -> Option<WsMessage> {
+    when raw.len() < (2 as u64) { return Option::None }
+    b0 := raw[0]
+    b1 := raw[1]
+    opcode := b0 & (15 as u8)
+    masked := (b1 & (128 as u8)) != (0 as u8)
+    mut plen: u64 = (b1 & (127 as u8)) as u64
+    mut pos: u64 = 2
+    when plen == (126 as u64) {
+        when raw.len() < (4 as u64) { return Option::None }
+        plen = ((raw[2] as u64) << (8 as u32)) | (raw[3] as u64)
+        pos = 4 as u64
+    } else when plen == (127 as u64) {
+        when raw.len() < (10 as u64) { return Option::None }
+        plen = 0 as u64
+        mut k: u64 = 0
+        while k < (8 as u64) {
+            plen = (plen << (8 as u32)) | (raw[pos + k] as u64)
+            k += (1 as u64)
+        }
+        pos = 10 as u64
+    }
+    mut m0: u8 = 0
+    mut m1: u8 = 0
+    mut m2: u8 = 0
+    mut m3: u8 = 0
+    when masked {
+        when raw.len() < pos + (4 as u64) { return Option::None }
+        m0 = raw[pos] m1 = raw[pos + (1 as u64)] m2 = raw[pos + (2 as u64)] m3 = raw[pos + (3 as u64)]
+        pos += (4 as u64)
+    }
+    when raw.len() < pos + plen { return Option::None }
+    mut data := Vec<u8>()
+    mut text := String("")
+    mut i: u64 = 0
+    while i < plen {
+        mut b := raw[pos + i]
+        when masked {
+            mod := i % (4 as u64)
+            mk := when mod == (0 as u64) { m0 } else when mod == (1 as u64) { m1 } else when mod == (2 as u64) { m2 } else { m3 }
+            b = b ^ mk
+        }
+        data.push(b)
+        text.push(char_from_u32(b as u32))
+        i += (1 as u64)
+    }
+    return Option::Some(WsMessage { opcode: opcode, text: text, data: data })
+}
+
+fun str_to_vec(s: String) -> Vec<u8> {
+    mut v := Vec<u8>()
+    mut i: u64 = 0
+    while i < s.len() {
+        v.push(s.byte_at(i) as u8)
+        i += (1 as u64)
+    }
+    return v
+}
+
+fun vec_to_str(v: Vec<u8>) -> String {
+    mut s := String("")
+    mut i: u64 = 0
+    while i < v.len() {
+        s.push(char_from_u32(v[i] as u32))
+        i += (1 as u64)
+    }
+    return s
+}
+
+fun empty_tls() -> tls::TlsStream {
+    return tls::TlsStream {
+        sock: 0 as u64,
+        ws2: 0 as *u8,
+        sec: 0 as *u8,
+        cred: 0 as u64,
+        ctx: 0 as u64,
+        cb_header: 0 as u32,
+        cb_trailer: 0 as u32,
+        cb_max_msg: 0 as u32,
+        recv_buf: 0 as u64,
+        recv_len: 0 as u64,
+        recv_cap: 0 as u64,
+        closed: true,
+        error: String(""),
+    }
+}
+
+pub fun connect(raw_url: String) -> Result<WsClient, String> {
+    trimmed := raw_url.trim()
+    mut mapped := trimmed.clone()
+    when trimmed.starts_with("wss://") {
+        mapped = String("https://")
+        mapped.append(trimmed.slice(6 as u64, trimmed.len()))
+    } else when trimmed.starts_with("ws://") {
+        mapped = String("http://")
+        mapped.append(trimmed.slice(5 as u64, trimmed.len()))
+    }
+    parsed_res := url::Url::parse(mapped)
+    when parsed_res.is_err() {
+        return Result::Err(parsed_res.unwrap_err())
+    }
+    u := parsed_res.unwrap()
+
+    mut r := rng::Rng::from_time()
+    mut key_bytes := Vec<u8>()
+    mut i: u64 = 0
+    while i < (16 as u64) {
+        key_bytes.push((r.next_u32() & (255 as u32)) as u8)
+        i += (1 as u64)
+    }
+    ws_key := base64_encode_bytes(key_bytes)
+
+    mut req := String("GET ")
+    req.append(u.request_target())
+    req.append(" HTTP/1.1\r\nHost: ")
+    req.append(u.host.clone())
+    req.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    req.append(ws_key.clone())
+    req.append("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+    when u.is_https() {
+        mut t := tls::TlsStream::connect(u.host.clone(), u.port)
+        when !t.ok() {
+            return Result::Err(t.error.clone())
+        }
+        when !t.write(req) {
+            t.close()
+            return Result::Err(String("failed to send wss upgrade request"))
+        }
+        resp := t.read()
+        when !resp.contains("101") {
+            t.close()
+            return Result::Err("websocket handshake rejected: {resp}")
+        }
+        return Result::Ok(WsClient {
+            is_tls: true,
+            tcp: net::TcpStream { handle: 0 as *u8 },
+            tls: t,
+            connected: true,
+        })
+    }
+
+    mut s := net::TcpStream::connect(u.authority())
+    when pointer_is_null(s.handle) {
+        return Result::Err("failed to connect to {u.authority()}")
+    }
+    when !s.write_string(req) {
+        _ := s.close()
+        return Result::Err(String("failed to send ws upgrade request"))
+    }
+    resp := s.read()
+    when !resp.contains("101") {
+        _ := s.close()
+        return Result::Err("websocket handshake rejected: {resp}")
+    }
+    return Result::Ok(WsClient {
+        is_tls: false,
+        tcp: s,
+        tls: empty_tls(),
+        connected: true,
+    })
+}
+
+extend WsClient {
+    pub fun ok(self) -> bool => self.connected
+
+    pub fun send_frame(mut self, opcode: u8, payload: Vec<u8>) -> bool {
+        when !self.connected { return false }
+        frame := encode_frame(opcode, payload, true)
+        when self.is_tls {
+            return self.tls.write_vec(frame)
+        }
+        return self.tcp.write_string(vec_to_str(frame))
+    }
+
+    pub fun send_text(mut self, text: String) -> bool {
+        return self.send_frame(OP_TEXT, str_to_vec(text))
+    }
+
+    pub fun send_binary(mut self, data: Vec<u8>) -> bool {
+        return self.send_frame(OP_BINARY, data)
+    }
+
+    pub fun ping(mut self, payload: String) -> bool {
+        return self.send_frame(OP_PING, str_to_vec(payload))
+    }
+
+    pub fun recv(mut self) -> Option<WsMessage> {
+        when !self.connected { return Option::None }
+        mut raw := Vec<u8>()
+        when self.is_tls {
+            raw = self.tls.read_vec()
+        } else {
+            raw = str_to_vec(self.tcp.read())
+        }
+        return decode_frame(raw)
+    }
+
+    pub fun close(mut self) {
+        when !self.connected { return }
+        _ := self.send_frame(OP_CLOSE, Vec<u8>())
+        self.connected = false
+        when self.is_tls {
+            self.tls.close()
+        } else {
+            _ := self.tcp.close()
+        }
+    }
+}
+
+#[test]
+fun test_ws_rfc6455_sha1_and_frames() {
+    // Official RFC 6455 Section 1.3 test vector
+    accept := compute_accept(String("dGhlIHNhbXBsZSBub25jZQ=="))
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    frame := encode_frame(OP_TEXT, str_to_vec(String("hello rnet")), true)
+    decoded := decode_frame(frame).unwrap()
+    assert(decoded.opcode == OP_TEXT)
+    assert(decoded.text == "hello rnet")
+
+    req := http::parse_request(String("GET /chat HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")).unwrap()
+    resp := accept_handshake(&req).unwrap()
+    assert(resp.status == 101)
+    assert(resp.header("sec-websocket-accept") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}

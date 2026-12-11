@@ -1,0 +1,229 @@
+// Native HTTPS / TLS transport for rnet (`rnet::https`).
+// Uses Windows WinHTTP (winhttp.dll) on Windows and `curl` fallback on POSIX.
+
+use std::mem
+use std::process
+use std::system
+use rnet::url
+
+extern "C" fun calloc(count: u64, size: u64) -> *u8;
+extern "C" fun free(block: *u8);
+
+type RnetWideFn = extern "C" fun(u32, u32, *u8, i32, *u8, i32) -> i32
+type WinHttpOpenFn = extern "C" fun(*u8, u32, *u8, *u8, u32) -> *u8
+type WinHttpConnectFn = extern "C" fun(*u8, *u8, u32, u32) -> *u8
+type WinHttpOpenReqFn = extern "C" fun(*u8, *u8, *u8, *u8, *u8, *u8, u32) -> *u8
+type WinHttpSendReqFn = extern "C" fun(*u8, *u8, u32, *u8, u32, u32, u64) -> i32
+type WinHttpRecvRespFn = extern "C" fun(*u8, *u8) -> i32
+type WinHttpQueryHdrFn = extern "C" fun(*u8, u32, *u8, *u8, *u32, *u32) -> i32
+type WinHttpQueryAvailFn = extern "C" fun(*u8, *u32) -> i32
+type WinHttpReadFn = extern "C" fun(*u8, *u8, u32, *u32) -> i32
+type WinHttpCloseFn = extern "C" fun(*u8) -> i32
+
+pub struct HttpsRawResponse {
+    pub status: i32,
+    pub headers: String,
+    pub body: String,
+    pub error: String,
+}
+
+fun alloc_zero(bytes: u64) -> *u8 {
+    return calloc(1 as u64, bytes)
+}
+
+fun to_wide_win(text: String) -> *u8 {
+    kernel := load_library("kernel32.dll")
+    when pointer_is_null(kernel) { return 0 as *u8 }
+    conv := load_symbol(kernel, "MultiByteToWideChar") as RnetWideFn
+    n := text.len()
+    narrow := alloc_zero(n + (1 as u64))
+    mut i: u64 = 0
+    while i < n {
+        p := ((narrow as u64) + i) as *u8
+        *p = text.byte_at(i) as u8
+        i += (1 as u64)
+    }
+    wcap := (n + (1 as u64)) as i32
+    wide := alloc_zero((n + (1 as u64)) * (2 as u64))
+    rc := conv(65001 as u32, 0 as u32, narrow, wcap, wide, wcap)
+    free(narrow)
+    unload_library(kernel)
+    when rc == 0 {
+        free(wide)
+        return 0 as *u8
+    }
+    return wide
+}
+
+fun send_winhttp(method: String, parsed: url::Url, headers_block: String, body: String) -> HttpsRawResponse {
+    winhttp := load_library("winhttp.dll")
+    when pointer_is_null(winhttp) {
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("winhttp.dll not available") }
+    }
+
+    open_fn := load_symbol(winhttp, "WinHttpOpen") as WinHttpOpenFn
+    conn_fn := load_symbol(winhttp, "WinHttpConnect") as WinHttpConnectFn
+    req_fn := load_symbol(winhttp, "WinHttpOpenRequest") as WinHttpOpenReqFn
+    send_fn := load_symbol(winhttp, "WinHttpSendRequest") as WinHttpSendReqFn
+    recv_fn := load_symbol(winhttp, "WinHttpReceiveResponse") as WinHttpRecvRespFn
+    qhdr_fn := load_symbol(winhttp, "WinHttpQueryHeaders") as WinHttpQueryHdrFn
+    avail_fn := load_symbol(winhttp, "WinHttpQueryDataAvailable") as WinHttpQueryAvailFn
+    read_fn := load_symbol(winhttp, "WinHttpReadData") as WinHttpReadFn
+    close_fn := load_symbol(winhttp, "WinHttpCloseHandle") as WinHttpCloseFn
+
+    w_agent := to_wide_win(String("rnet/0.1"))
+    session := open_fn(w_agent, 0 as u32, 0 as *u8, 0 as *u8, 0 as u32)
+    free(w_agent)
+    when pointer_is_null(session) {
+        unload_library(winhttp)
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("WinHttpOpen failed") }
+    }
+
+    w_host := to_wide_win(parsed.host.clone())
+    conn := conn_fn(session, w_host, parsed.port as u32, 0 as u32)
+    free(w_host)
+    when pointer_is_null(conn) {
+        _ := close_fn(session)
+        unload_library(winhttp)
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("WinHttpConnect failed") }
+    }
+
+    w_method := to_wide_win(method)
+    w_target := to_wide_win(parsed.request_target())
+    flags: u32 = when parsed.is_https() { 8388608 as u32 } else { 0 as u32 }
+    req := req_fn(conn, w_method, w_target, 0 as *u8, 0 as *u8, 0 as *u8, flags)
+    free(w_method)
+    free(w_target)
+    when pointer_is_null(req) {
+        _ := close_fn(conn)
+        _ := close_fn(session)
+        unload_library(winhttp)
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("WinHttpOpenRequest failed") }
+    }
+
+    mut w_hdrs := 0 as *u8
+    mut hdr_len: u32 = 0
+    when !headers_block.is_empty() {
+        w_hdrs = to_wide_win(headers_block.clone())
+        hdr_len = 4294967295 as u32
+    }
+
+    blen := body.len() as u32
+    mut bptr := 0 as *u8
+    when blen > (0 as u32) {
+        bptr = alloc_zero((blen as u64) + (1 as u64))
+        mut bi: u64 = 0
+        while bi < (blen as u64) {
+            bp := ((bptr as u64) + bi) as *u8
+            *bp = body.byte_at(bi) as u8
+            bi += (1 as u64)
+        }
+    }
+
+    ok_send := send_fn(req, w_hdrs, hdr_len, bptr, blen, blen, 0 as u64)
+    when !pointer_is_null(w_hdrs) { free(w_hdrs) }
+    when !pointer_is_null(bptr) { free(bptr) }
+    when ok_send == 0 {
+        _ := close_fn(req)
+        _ := close_fn(conn)
+        _ := close_fn(session)
+        unload_library(winhttp)
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("WinHttpSendRequest failed") }
+    }
+
+    when recv_fn(req, 0 as *u8) == 0 {
+        _ := close_fn(req)
+        _ := close_fn(conn)
+        _ := close_fn(session)
+        unload_library(winhttp)
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: String("WinHttpReceiveResponse failed") }
+    }
+
+    mut status_code: u32 = 0
+    mut status_size: u32 = 4
+    _ := qhdr_fn(req, 536870931 as u32, 0 as *u8, (&raw mut status_code) as *u8, &raw mut status_size, 0 as *u32)
+
+    mut resp_body := String("")
+    mut avail: u32 = 0
+    while avail_fn(req, &raw mut avail) != 0 && avail > (0 as u32) {
+        chunk := alloc_zero((avail as u64) + (1 as u64))
+        mut got: u32 = 0
+        when read_fn(req, chunk, avail, &raw mut got) != 0 && got > (0 as u32) {
+            mut i: u64 = 0
+            while i < (got as u64) {
+                p := ((chunk as u64) + i) as *u8
+                resp_body.push(char_from_u32((*p) as u32))
+                i += (1 as u64)
+            }
+        }
+        free(chunk)
+        avail = 0
+    }
+
+    _ := close_fn(req)
+    _ := close_fn(conn)
+    _ := close_fn(session)
+    unload_library(winhttp)
+    return HttpsRawResponse {
+        status: status_code as i32,
+        headers: String(""),
+        body: resp_body,
+        error: String(""),
+    }
+}
+
+fun send_curl_posix(method: String, raw_url: String, headers_block: String, body: String) -> HttpsRawResponse {
+    mut args := Vec<String>()
+    args.push(String("-sS"))
+    args.push(String("-X"))
+    args.push(method)
+    args.push(String("-w"))
+    args.push(String("\n__RNET_STATUS__:%{http_code}"))
+    when !headers_block.is_empty() {
+        lines := headers_block.split("\r\n")
+        mut i: u64 = 0
+        while i < lines.len() {
+            line := lines[i].trim()
+            when !line.is_empty() {
+                args.push(String("-H"))
+                args.push(line)
+            }
+            i += 1
+        }
+    }
+    when !body.is_empty() {
+        args.push(String("--data-raw"))
+        args.push(body)
+    }
+    args.push(raw_url)
+    res := process::run_capture_args("curl", args)
+    when res.exit_code != 0 {
+        return HttpsRawResponse { status: 0, headers: String(""), body: String(""), error: res.stderr.clone() }
+    }
+    marker := String("\n__RNET_STATUS__:")
+    out := res.stdout
+    mut idx: i64 = -1
+    mut i: u64 = 0
+    while i + marker.len() <= out.len() {
+        when out.slice(i, i + marker.len()) == marker {
+            idx = i as i64
+        }
+        i += 1
+    }
+    when idx < 0 {
+        return HttpsRawResponse { status: 200, headers: String(""), body: out, error: String("") }
+    }
+    pos := idx as u64
+    resp_body := out.slice(0, pos)
+    code_str := out.slice(pos + marker.len(), out.len()).trim()
+    parsed := code_str.try_to_i32()
+    code := when parsed.is_some() { parsed.unwrap() } else { 200 }
+    return HttpsRawResponse { status: code, headers: String(""), body: resp_body, error: String("") }
+}
+
+pub fun send(method: String, raw_url: String, parsed: url::Url, headers_block: String, body: String) -> HttpsRawResponse {
+    when system::os() == "windows" {
+        return send_winhttp(method, parsed, headers_block, body)
+    }
+    return send_curl_posix(method, raw_url, headers_block, body)
+}

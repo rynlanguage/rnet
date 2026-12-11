@@ -1,0 +1,114 @@
+// UDP socket & lightweight game packet framing for rnet.
+
+use std::net
+
+pub struct UdpPeer {
+    pub socket: net::UdpSocket,
+}
+
+pub struct UdpPacket {
+    pub kind: u8,
+    pub seq: u32,
+    pub payload: String,
+    pub valid: bool,
+}
+
+pub fun bind(address: str) -> UdpPeer {
+    return UdpPeer { socket: net::UdpSocket::bind(address) }
+}
+
+pub fun bind_port(port: u16) -> UdpPeer {
+    mut addr := String("0.0.0.0:")
+    addr.append(String(port))
+    return UdpPeer { socket: net::UdpSocket::bind(addr) }
+}
+
+extend UdpPeer {
+    pub fun ok(self) -> bool {
+        return !pointer_is_null(self.socket.handle)
+    }
+
+    pub fun connect(mut self, address: str) -> bool {
+        return self.socket.connect(address)
+    }
+
+    pub fun send(mut self, data: str) -> bool {
+        return self.socket.write(data)
+    }
+
+    pub fun send_string(mut self, data: String) -> bool {
+        return __udp_write(self.socket.handle, data)
+    }
+
+    pub fun recv(mut self) -> String {
+        return self.socket.read()
+    }
+
+    pub fun close(mut self) -> bool {
+        return self.socket.close()
+    }
+}
+
+// Simple text-safe packet framing: "<kind>|<seq>|<payload>"
+pub fun encode_packet(kind: u8, seq: u32, payload: str) -> String {
+    mut out := String(kind as u32)
+    out.push('|')
+    out.append(String(seq))
+    out.push('|')
+    out.append(payload)
+    return out
+}
+
+pub fun decode_packet(raw: String) -> UdpPacket {
+    mut first_bar: i64 = -1
+    mut second_bar: i64 = -1
+    mut i: u64 = 0
+    n := raw.len()
+    while i < n {
+        when raw.byte_at(i) == 124 {
+            when first_bar < 0 {
+                first_bar = i as i64
+            } else {
+                second_bar = i as i64
+                break
+            }
+        }
+        i += 1
+    }
+    when first_bar < 0 || second_bar < 0 {
+        return UdpPacket { kind: 0 as u8, seq: 0 as u32, payload: String(""), valid: false }
+    }
+    k_str := raw.slice(0, first_bar as u64)
+    s_str := raw.slice((first_bar as u64) + 1, second_bar as u64)
+    payload := raw.slice((second_bar as u64) + 1, n)
+    k_opt := k_str.try_to_i32()
+    s_opt := s_str.try_to_i32()
+    when k_opt.is_none() || s_opt.is_none() {
+        return UdpPacket { kind: 0 as u8, seq: 0 as u32, payload: String(""), valid: false }
+    }
+    return UdpPacket {
+        kind: k_opt.unwrap() as u8,
+        seq: s_opt.unwrap() as u32,
+        payload: payload,
+        valid: true,
+    }
+}
+
+#[test]
+fun test_udp_bind_and_packet_framing() {
+    mut a := bind("127.0.0.1:49201")
+    mut b := bind("127.0.0.1:49202")
+    assert(a.ok())
+    assert(b.ok())
+    assert(a.connect("127.0.0.1:49202"))
+    pkt := encode_packet(3 as u8, 42 as u32, "pos:8.5,7.0,24.0")
+    assert(a.send_string(pkt))
+    got := b.recv()
+    decoded := decode_packet(got)
+    assert(decoded.valid)
+    assert(decoded.kind == (3 as u8))
+    assert(decoded.seq == (42 as u32))
+    assert(decoded.payload == "pos:8.5,7.0,24.0")
+    _ := a.close()
+    _ := b.close()
+}

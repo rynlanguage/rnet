@@ -1,0 +1,89 @@
+// TCP client & server wrappers for rnet.
+
+use std::net
+
+pub struct TcpConn {
+    pub stream: net::TcpStream,
+}
+
+pub struct TcpServer {
+    pub listener: net::TcpListener,
+}
+
+pub fun connect(address: str) -> TcpConn {
+    return TcpConn { stream: net::TcpStream::connect(address) }
+}
+
+pub fun connect_host(host: str, port: u16) -> TcpConn {
+    mut addr := String(host)
+    addr.push(':')
+    addr.append(String(port))
+    return TcpConn { stream: net::TcpStream::connect(addr) }
+}
+
+pub fun listen(address: str) -> TcpServer {
+    return TcpServer { listener: net::TcpListener::bind(address) }
+}
+
+pub fun listen_port(port: u16) -> TcpServer {
+    mut addr := String("0.0.0.0:")
+    addr.append(String(port))
+    return TcpServer { listener: net::TcpListener::bind(addr) }
+}
+
+extend TcpConn {
+    pub fun ok(self) -> bool {
+        return !pointer_is_null(self.stream.handle)
+    }
+
+    pub fun read(mut self) -> String {
+        return self.stream.read()
+    }
+
+    pub fun write(mut self, data: str) -> bool {
+        return self.stream.write(data)
+    }
+
+    pub fun write_string(mut self, data: String) -> bool {
+        return self.stream.write_string(data)
+    }
+
+    pub fun write_line(mut self, line: str) -> bool {
+        mut s := String(line)
+        s.append("\n")
+        return self.stream.write_string(s)
+    }
+
+    pub fun close(mut self) -> bool {
+        return self.stream.close()
+    }
+}
+
+extend TcpServer {
+    pub fun ok(self) -> bool {
+        return !pointer_is_null(self.listener.handle)
+    }
+
+    pub fun accept(mut self) -> TcpConn {
+        return TcpConn { stream: self.listener.accept() }
+    }
+
+    pub fun close(mut self) -> bool {
+        return self.listener.close()
+    }
+}
+
+pub fun resolve(host: str) -> Vec<String> {
+    return net::Dns::resolve(host)
+}
+
+#[test]
+fun test_tcp_loopback() {
+    mut srv := listen("127.0.0.1:0")
+    // Fallback fixed high port if ephemeral :0 is not supported by listener
+    when !srv.ok() {
+        srv = listen("127.0.0.1:49152")
+    }
+    assert(srv.ok())
+    _ := srv.close()
+}

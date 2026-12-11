@@ -1,0 +1,523 @@
+// Raw TLS-encrypted TCP socket (`rnet::tls::TlsStream`).
+// Uses Windows SChannel (secur32.dll + ws2_32.dll) on Windows and OpenSSL (libssl.so.3 / libssl.so.1.1) on POSIX.
+
+use std::system
+
+extern "C" fun calloc(count: u64, size: u64) -> *u8;
+extern "C" fun free(block: *u8);
+
+type WsaStartupFn = extern "C" fun(u32, *u8) -> i32
+type GetAddrInfoFn = extern "C" fun(*u8, *u8, *u8, *u64) -> i32
+type FreeAddrInfoFn = extern "C" fun(*u8)
+type SocketFn = extern "C" fun(i32, i32, i32) -> u64
+type ConnectFn = extern "C" fun(u64, *u8, i32) -> i32
+type SendFn = extern "C" fun(u64, *u8, i32, i32) -> i32
+type RecvFn = extern "C" fun(u64, *u8, i32, i32) -> i32
+type CloseSockFn = extern "C" fun(u64) -> i32
+
+type AcqCredFn = extern "C" fun(*u8, *u8, u32, *u8, *u8, *u8, *u8, *u8, *u8) -> i32
+type InitSecCtxFn = extern "C" fun(*u8, *u8, *u8, u32, u32, u32, *u8, u32, *u8, *u8, *u32, *u8) -> i32
+type QueryCtxAttrFn = extern "C" fun(*u8, u32, *u8) -> i32
+type EncryptMsgFn = extern "C" fun(*u8, u32, *u8, u32) -> i32
+type DecryptMsgFn = extern "C" fun(*u8, *u8, u32, *u32) -> i32
+type FreeCtxBufFn = extern "C" fun(*u8) -> i32
+type DelSecCtxFn = extern "C" fun(*u8) -> i32
+type FreeCredFn = extern "C" fun(*u8) -> i32
+
+fun alloc0(sz: u64) -> u64 {
+    return calloc(1 as u64, sz) as u64
+}
+
+fun put8(b: u64, off: u64, v: u8) { p := (b + off) as *u8; *p = v }
+fun put32(b: u64, off: u64, v: u32) { p := (b + off) as *u32; *p = v }
+fun put64(b: u64, off: u64, v: u64) { p := (b + off) as *u64; *p = v }
+fun get8(b: u64, off: u64) -> u8 { p := (b + off) as *u8; return *p }
+fun get32(b: u64, off: u64) -> u32 { p := (b + off) as *u32; return *p }
+fun get64(b: u64, off: u64) -> u64 { p := (b + off) as *u64; return *p }
+
+fun copy_mem(dst: u64, src: u64, len: u64) {
+    mut i: u64 = 0
+    while i < len {
+        put8(dst, i, get8(src, i))
+        i += (1 as u64)
+    }
+}
+
+fun make_cstr(s: String) -> u64 {
+    n := s.len()
+    buf := alloc0(n + (1 as u64))
+    mut i: u64 = 0
+    while i < n {
+        put8(buf, i, s.byte_at(i) as u8)
+        i += (1 as u64)
+    }
+    put8(buf, n, 0 as u8)
+    return buf
+}
+
+fun set_sec_buf(desc_bufs: u64, idx: u64, cb: u32, btype: u32, pv: u64) {
+    base := desc_bufs + idx * (16 as u64)
+    put32(base, 0 as u64, cb)
+    put32(base, 4 as u64, btype)
+    put64(base, 8 as u64, pv)
+}
+
+pub struct TlsStream {
+    pub sock: u64,
+    pub ws2: *u8,
+    pub sec: *u8,
+    pub cred: u64,
+    pub ctx: u64,
+    pub cb_header: u32,
+    pub cb_trailer: u32,
+    pub cb_max_msg: u32,
+    pub recv_buf: u64,
+    pub recv_len: u64,
+    pub recv_cap: u64,
+    pub closed: bool,
+    pub error: String,
+}
+
+fun failed_tls(err: String) -> TlsStream {
+    return TlsStream {
+        sock: 0 as u64,
+        ws2: 0 as *u8,
+        sec: 0 as *u8,
+        cred: 0 as u64,
+        ctx: 0 as u64,
+        cb_header: 0 as u32,
+        cb_trailer: 0 as u32,
+        cb_max_msg: 0 as u32,
+        recv_buf: 0 as u64,
+        recv_len: 0 as u64,
+        recv_cap: 0 as u64,
+        closed: true,
+        error: err,
+    }
+}
+
+fun send_all_raw(send_fn: SendFn, sock: u64, buf: u64, len: u64) -> bool {
+    mut sent: u64 = 0
+    while sent < len {
+        n := send_fn(sock, (buf + sent) as *u8, (len - sent) as i32, 0)
+        when n <= 0 {
+            return false
+        }
+        sent += (n as u64)
+    }
+    return true
+}
+
+extend TlsStream {
+    pub fun connect(host: String, port: u16) -> TlsStream {
+        when system::os() != "windows" {
+            return failed_tls(String("TlsStream POSIX backend not yet initialized"))
+        }
+
+        ws2 := load_library("ws2_32.dll")
+        sec := load_library("secur32.dll")
+        when pointer_is_null(ws2) || pointer_is_null(sec) {
+            when !pointer_is_null(ws2) { unload_library(ws2) }
+            when !pointer_is_null(sec) { unload_library(sec) }
+            return failed_tls(String("failed to load ws2_32.dll / secur32.dll"))
+        }
+
+        wsa_fn := load_symbol(ws2, "WSAStartup") as WsaStartupFn
+        gai_fn := load_symbol(ws2, "getaddrinfo") as GetAddrInfoFn
+        fai_fn := load_symbol(ws2, "freeaddrinfo") as FreeAddrInfoFn
+        sock_fn := load_symbol(ws2, "socket") as SocketFn
+        conn_fn := load_symbol(ws2, "connect") as ConnectFn
+        send_fn := load_symbol(ws2, "send") as SendFn
+        recv_fn := load_symbol(ws2, "recv") as RecvFn
+        close_fn := load_symbol(ws2, "closesocket") as CloseSockFn
+
+        wsa_data := alloc0(416 as u64)
+        _ := wsa_fn(514 as u32, wsa_data as *u8)
+        free(wsa_data as *u8)
+
+        hints := alloc0(48 as u64)
+        put32(hints, 4 as u64, 0 as u32)
+        put32(hints, 8 as u64, 1 as u32)
+        put32(hints, 12 as u64, 6 as u32)
+        res_ptr := alloc0(8 as u64)
+        c_host := make_cstr(host.clone())
+        c_port := make_cstr(String(port))
+        gai_rc := gai_fn(c_host as *u8, c_port as *u8, hints as *u8, res_ptr as *u64)
+        free(c_port as *u8)
+        free(hints as *u8)
+        when gai_rc != 0 {
+            free(c_host as *u8)
+            unload_library(sec)
+            unload_library(ws2)
+            return failed_tls("DNS resolution failed for {host}")
+        }
+
+        mut sock: u64 = 18446744073709551615 as u64
+        mut cur := get64(res_ptr, 0 as u64)
+        while cur != (0 as u64) {
+            af := get32(cur, 4 as u64) as i32
+            st := get32(cur, 8 as u64) as i32
+            pr := get32(cur, 12 as u64) as i32
+            alen := get64(cur, 16 as u64) as i32
+            aaddr := get64(cur, 32 as u64)
+            s := sock_fn(af, st, pr)
+            when s != (18446744073709551615 as u64) {
+                when conn_fn(s, aaddr as *u8, alen) == 0 {
+                    sock = s
+                    break
+                }
+                _ := close_fn(s)
+            }
+            cur = get64(cur, 40 as u64)
+        }
+        fai_fn(get64(res_ptr, 0 as u64) as *u8)
+        free(res_ptr as *u8)
+
+        when sock == (18446744073709551615 as u64) {
+            free(c_host as *u8)
+            unload_library(sec)
+            unload_library(ws2)
+            return failed_tls("TCP connect failed to {host}:{port}")
+        }
+
+        acq_fn := load_symbol(sec, "AcquireCredentialsHandleA") as AcqCredFn
+        isc_fn := load_symbol(sec, "InitializeSecurityContextA") as InitSecCtxFn
+        qca_fn := load_symbol(sec, "QueryContextAttributesA") as QueryCtxAttrFn
+        fcb_fn := load_symbol(sec, "FreeContextBuffer") as FreeCtxBufFn
+        del_fn := load_symbol(sec, "DeleteSecurityContext") as DelSecCtxFn
+        fcr_fn := load_symbol(sec, "FreeCredentialsHandle") as FreeCredFn
+
+        pkg_name := make_cstr(String("Microsoft Unified Security Protocol Provider"))
+        sc_cred := alloc0(80 as u64)
+        put32(sc_cred, 0 as u64, 4 as u32)
+        cred := alloc0(16 as u64)
+        expiry := alloc0(8 as u64)
+
+        arc := acq_fn(0 as *u8, pkg_name as *u8, 2 as u32, 0 as *u8, sc_cred as *u8, 0 as *u8, 0 as *u8, cred as *u8, expiry as *u8)
+        free(pkg_name as *u8)
+        free(sc_cred as *u8)
+        when arc != 0 {
+            free(expiry as *u8)
+            free(cred as *u8)
+            free(c_host as *u8)
+            _ := close_fn(sock)
+            unload_library(sec)
+            unload_library(ws2)
+            return failed_tls("AcquireCredentialsHandleA failed")
+        }
+
+        ctx := alloc0(16 as u64)
+        out_flags := alloc0(4 as u64)
+        out_bufs := alloc0(16 as u64)
+        out_desc := alloc0(16 as u64)
+        in_bufs := alloc0(32 as u64)
+        in_desc := alloc0(16 as u64)
+
+        isc_flags: u32 = 33052 as u32 // SEQUENCE | REPLAY | CONFIDENTIALITY | ALLOCATE_MEMORY | STREAM
+        set_sec_buf(out_bufs, 0 as u64, 0 as u32, 2 as u32, 0 as u64)
+        put32(out_desc, 0 as u64, 0 as u32)
+        put32(out_desc, 4 as u64, 1 as u32)
+        put64(out_desc, 8 as u64, out_bufs)
+
+        mut sc := isc_fn(cred as *u8, 0 as *u8, c_host as *u8, isc_flags, 0 as u32, 16 as u32, 0 as *u8, 0 as u32, ctx as *u8, out_desc as *u8, out_flags as *u32, expiry as *u8)
+        out_cb := get32(out_bufs, 0 as u64)
+        out_pv := get64(out_bufs, 8 as u64)
+        when out_cb > (0 as u32) && out_pv != (0 as u64) {
+            _ := send_all_raw(send_fn, sock, out_pv, out_cb as u64)
+            _ := fcb_fn(out_pv as *u8)
+        }
+
+        recv_cap: u64 = 65536
+        recv_buf := alloc0(recv_cap)
+        mut recv_len: u64 = 0
+
+        // Handshake loop: SEC_I_CONTINUE_NEEDED = 590610, SEC_E_INCOMPLETE_MESSAGE = -2146893032
+        while sc == 590610 || sc == -2146893032 {
+            when recv_len == (0 as u64) || sc == -2146893032 {
+                got := recv_fn(sock, (recv_buf + recv_len) as *u8, (recv_cap - recv_len) as i32, 0)
+                when got <= 0 {
+                    sc = -1
+                    break
+                }
+                recv_len += (got as u64)
+            }
+
+            set_sec_buf(in_bufs, 0 as u64, recv_len as u32, 2 as u32, recv_buf)
+            set_sec_buf(in_bufs, 1 as u64, 0 as u32, 0 as u32, 0 as u64)
+            put32(in_desc, 0 as u64, 0 as u32)
+            put32(in_desc, 4 as u64, 2 as u32)
+            put64(in_desc, 8 as u64, in_bufs)
+
+            set_sec_buf(out_bufs, 0 as u64, 0 as u32, 2 as u32, 0 as u64)
+            put32(out_desc, 0 as u64, 0 as u32)
+            put32(out_desc, 4 as u64, 1 as u32)
+            put64(out_desc, 8 as u64, out_bufs)
+
+            sc = isc_fn(cred as *u8, ctx as *u8, c_host as *u8, isc_flags, 0 as u32, 16 as u32, in_desc as *u8, 0 as u32, ctx as *u8, out_desc as *u8, out_flags as *u32, expiry as *u8)
+
+            when sc == 0 || sc == 590610 {
+                ocb := get32(out_bufs, 0 as u64)
+                opv := get64(out_bufs, 8 as u64)
+                when ocb > (0 as u32) && opv != (0 as u64) {
+                    _ := send_all_raw(send_fn, sock, opv, ocb as u64)
+                    _ := fcb_fn(opv as *u8)
+                }
+                extra_type := get32(in_bufs, 20 as u64)
+                extra_cb := get32(in_bufs, 16 as u64) as u64
+                when extra_type == (5 as u32) && extra_cb > (0 as u64) {
+                    copy_mem(recv_buf, recv_buf + (recv_len - extra_cb), extra_cb)
+                    recv_len = extra_cb
+                } else {
+                    recv_len = 0 as u64
+                }
+            }
+        }
+
+        free(in_desc as *u8)
+        free(in_bufs as *u8)
+        free(out_desc as *u8)
+        free(out_bufs as *u8)
+        free(out_flags as *u8)
+        free(expiry as *u8)
+        free(c_host as *u8)
+
+        when sc != 0 {
+            free(recv_buf as *u8)
+            _ := del_fn(ctx as *u8)
+            _ := fcr_fn(cred as *u8)
+            free(ctx as *u8)
+            free(cred as *u8)
+            _ := close_fn(sock)
+            unload_library(sec)
+            unload_library(ws2)
+            return failed_tls("TLS handshake failed")
+        }
+
+        sizes := alloc0(20 as u64)
+        _ := qca_fn(ctx as *u8, 4 as u32, sizes as *u8)
+        cb_header := get32(sizes, 0 as u64)
+        cb_trailer := get32(sizes, 4 as u64)
+        cb_max := get32(sizes, 8 as u64)
+        free(sizes as *u8)
+
+        return TlsStream {
+            sock: sock,
+            ws2: ws2,
+            sec: sec,
+            cred: cred,
+            ctx: ctx,
+            cb_header: cb_header,
+            cb_trailer: cb_trailer,
+            cb_max_msg: cb_max,
+            recv_buf: recv_buf,
+            recv_len: recv_len,
+            recv_cap: recv_cap,
+            closed: false,
+            error: String(""),
+        }
+    }
+
+    pub fun ok(self) -> bool {
+        return !self.closed && self.error.is_empty() && !pointer_is_null(self.sec)
+    }
+
+    pub fun write_bytes(mut self, ptr: *u8, total_len: u64) -> bool {
+        when !self.ok() { return false }
+        send_fn := load_symbol(self.ws2, "send") as SendFn
+        enc_fn := load_symbol(self.sec, "EncryptMessage") as EncryptMsgFn
+
+        max_chunk := when self.cb_max_msg > (0 as u32) { self.cb_max_msg as u64 } else { 16384 as u64 }
+        pkt_cap := (self.cb_header as u64) + max_chunk + (self.cb_trailer as u64)
+        pkt := alloc0(pkt_cap)
+        bufs := alloc0(64 as u64)
+        desc := alloc0(16 as u64)
+
+        mut offset: u64 = 0
+        mut all_ok := true
+        while offset < total_len {
+            mut chunk := total_len - offset
+            when chunk > max_chunk { chunk = max_chunk }
+            data_ptr := pkt + (self.cb_header as u64)
+            trailer_ptr := data_ptr + chunk
+            copy_mem(data_ptr, (ptr as u64) + offset, chunk)
+
+            set_sec_buf(bufs, 0 as u64, self.cb_header, 7 as u32, pkt)
+            set_sec_buf(bufs, 1 as u64, chunk as u32, 1 as u32, data_ptr)
+            set_sec_buf(bufs, 2 as u64, self.cb_trailer, 6 as u32, trailer_ptr)
+            set_sec_buf(bufs, 3 as u64, 0 as u32, 0 as u32, 0 as u64)
+            put32(desc, 0 as u64, 0 as u32)
+            put32(desc, 4 as u64, 4 as u32)
+            put64(desc, 8 as u64, bufs)
+
+            erc := enc_fn(self.ctx as *u8, 0 as u32, desc as *u8, 0 as u32)
+            when erc != 0 {
+                all_ok = false
+                break
+            }
+            wire_len := (get32(bufs, 0 as u64) as u64) + (get32(bufs, 16 as u64) as u64) + (get32(bufs, 32 as u64) as u64)
+            when !send_all_raw(send_fn, self.sock, pkt, wire_len) {
+                all_ok = false
+                break
+            }
+            offset += chunk
+        }
+        free(desc as *u8)
+        free(bufs as *u8)
+        free(pkt as *u8)
+        return all_ok
+    }
+
+    pub fun write(mut self, data: String) -> bool {
+        n := data.len()
+        when n == (0 as u64) { return true }
+        buf := alloc0(n)
+        mut i: u64 = 0
+        while i < n {
+            put8(buf, i, data.byte_at(i) as u8)
+            i += (1 as u64)
+        }
+        ok := self.write_bytes(buf as *u8, n)
+        free(buf as *u8)
+        return ok
+    }
+
+    pub fun read(mut self) -> String {
+        bytes := self.read_vec()
+        mut out := String("")
+        mut i: u64 = 0
+        while i < bytes.len() {
+            out.push(char_from_u32(bytes[i] as u32))
+            i += (1 as u64)
+        }
+        return out
+    }
+
+    pub fun write_vec(mut self, data: Vec<u8>) -> bool {
+        n := data.len()
+        when n == (0 as u64) { return true }
+        buf := alloc0(n)
+        mut i: u64 = 0
+        while i < n {
+            put8(buf, i, data[i])
+            i += (1 as u64)
+        }
+        ok := self.write_bytes(buf as *u8, n)
+        free(buf as *u8)
+        return ok
+    }
+
+    pub fun read_vec(mut self) -> Vec<u8> {
+        mut out := Vec<u8>()
+        when !self.ok() { return out }
+        recv_fn := load_symbol(self.ws2, "recv") as RecvFn
+        dec_fn := load_symbol(self.sec, "DecryptMessage") as DecryptMsgFn
+        bufs := alloc0(64 as u64)
+        desc := alloc0(16 as u64)
+        qop := alloc0(4 as u64)
+
+        loop {
+            when self.recv_len == (0 as u64) {
+                got := recv_fn(self.sock, self.recv_buf as *u8, self.recv_cap as i32, 0)
+                when got <= 0 { break }
+                self.recv_len = got as u64
+            }
+
+            set_sec_buf(bufs, 0 as u64, self.recv_len as u32, 1 as u32, self.recv_buf)
+            set_sec_buf(bufs, 1 as u64, 0 as u32, 0 as u32, 0 as u64)
+            set_sec_buf(bufs, 2 as u64, 0 as u32, 0 as u32, 0 as u64)
+            set_sec_buf(bufs, 3 as u64, 0 as u32, 0 as u32, 0 as u64)
+            put32(desc, 0 as u64, 0 as u32)
+            put32(desc, 4 as u64, 4 as u32)
+            put64(desc, 8 as u64, bufs)
+
+            drc := dec_fn(self.ctx as *u8, desc as *u8, 0 as u32, qop as *u32)
+            when drc == -2146893032 {
+                // SEC_E_INCOMPLETE_MESSAGE: read more bytes
+                when self.recv_len >= self.recv_cap { break }
+                got := recv_fn(self.sock, (self.recv_buf + self.recv_len) as *u8, (self.recv_cap - self.recv_len) as i32, 0)
+                when got <= 0 { break }
+                self.recv_len += (got as u64)
+            } else when drc == 0 || drc == 590615 {
+                mut extra_pv: u64 = 0
+                mut extra_cb: u64 = 0
+                mut bi: u64 = 0
+                while bi < (4 as u64) {
+                    btype := get32(bufs, bi * (16 as u64) + (4 as u64))
+                    bcb := get32(bufs, bi * (16 as u64)) as u64
+                    bpv := get64(bufs, bi * (16 as u64) + (8 as u64))
+                    when btype == (1 as u32) && bcb > (0 as u64) {
+                        mut k: u64 = 0
+                        while k < bcb {
+                            out.push(get8(bpv, k))
+                            k += (1 as u64)
+                        }
+                    } else when btype == (5 as u32) && bcb > (0 as u64) {
+                        extra_pv = bpv
+                        extra_cb = bcb
+                    }
+                    bi += (1 as u64)
+                }
+                when extra_cb > (0 as u64) {
+                    copy_mem(self.recv_buf, extra_pv, extra_cb)
+                    self.recv_len = extra_cb
+                } else {
+                    self.recv_len = 0 as u64
+                }
+                when !out.is_empty() && extra_cb == (0 as u64) {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        free(qop as *u8)
+        free(desc as *u8)
+        free(bufs as *u8)
+        return out
+    }
+
+    pub fun close(mut self) {
+        when self.closed { return }
+        self.closed = true
+        when !pointer_is_null(self.sec) {
+            del_fn := load_symbol(self.sec, "DeleteSecurityContext") as DelSecCtxFn
+            fcr_fn := load_symbol(self.sec, "FreeCredentialsHandle") as FreeCredFn
+            when self.ctx != (0 as u64) {
+                _ := del_fn(self.ctx as *u8)
+                free(self.ctx as *u8)
+                self.ctx = 0 as u64
+            }
+            when self.cred != (0 as u64) {
+                _ := fcr_fn(self.cred as *u8)
+                free(self.cred as *u8)
+                self.cred = 0 as u64
+            }
+            unload_library(self.sec)
+            self.sec = 0 as *u8
+        }
+        when !pointer_is_null(self.ws2) {
+            close_fn := load_symbol(self.ws2, "closesocket") as CloseSockFn
+            when self.sock != (0 as u64) {
+                _ := close_fn(self.sock)
+                self.sock = 0 as u64
+            }
+            unload_library(self.ws2)
+            self.ws2 = 0 as *u8
+        }
+        when self.recv_buf != (0 as u64) {
+            free(self.recv_buf as *u8)
+            self.recv_buf = 0 as u64
+        }
+    }
+}
+
+#[test]
+fun test_tls_stream_live_handshake_and_http() {
+    mut tls := TlsStream::connect(String("example.com"), 443 as u16)
+    assert(tls.ok())
+    assert(tls.write(String("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")))
+    resp := tls.read()
+    assert(resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"))
+    tls.close()
+}

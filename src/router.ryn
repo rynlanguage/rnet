@@ -1,0 +1,124 @@
+// Express/Axum-style HTTP router for rnet (`rnet::router`).
+// Supports method matching and `:param` path segments (e.g., `/users/:id/chunks/:chunk`).
+
+use std::map
+use rnet::http
+
+pub struct Route {
+    pub method: String,
+    pub pattern: String,
+    pub handler_id: u32,
+}
+
+pub struct RouteMatch {
+    pub matched: bool,
+    pub handler_id: u32,
+    pub params: map::StringMap,
+}
+
+pub struct Router {
+    pub routes: Vec<Route>,
+}
+
+fun split_segments(path: String) -> Vec<String> {
+    mut out := Vec<String>()
+    parts := path.split("/")
+    mut i: u64 = 0
+    while i < parts.len() {
+        p := parts[i].trim()
+        when !p.is_empty() {
+            out.push(p)
+        }
+        i += (1 as u64)
+    }
+    return out
+}
+
+extend Router {
+    pub fun new() -> Router {
+        return Router { routes: Vec<Route>() }
+    }
+
+    pub fun route(mut self, method: String, pattern: String, handler_id: u32) {
+        self.routes.push(Route {
+            method: method,
+            pattern: pattern,
+            handler_id: handler_id,
+        })
+    }
+
+    pub fun get(mut self, pattern: String, handler_id: u32) {
+        self.route(String("GET"), pattern, handler_id)
+    }
+
+    pub fun post(mut self, pattern: String, handler_id: u32) {
+        self.route(String("POST"), pattern, handler_id)
+    }
+
+    pub fun put(mut self, pattern: String, handler_id: u32) {
+        self.route(String("PUT"), pattern, handler_id)
+    }
+
+    pub fun delete(mut self, pattern: String, handler_id: u32) {
+        self.route(String("DELETE"), pattern, handler_id)
+    }
+
+    pub fun resolve(self, req: &http::Request) -> RouteMatch {
+        req_segs := split_segments(req.path.clone())
+        mut ri: u64 = 0
+        while ri < self.routes.len() {
+            when self.routes[ri].method == req.method || self.routes[ri].method == "*" {
+                pat_segs := split_segments(self.routes[ri].pattern.clone())
+                when pat_segs.len() == req_segs.len() {
+                    mut params := map::StringMap::new()
+                    mut ok := true
+                    mut si: u64 = 0
+                    while si < pat_segs.len() {
+                        ps := pat_segs[si].clone()
+                        rs := req_segs[si].clone()
+                        when ps.starts_with(":") && ps.len() > (1 as u64) {
+                            key := ps.slice(1 as u64, ps.len())
+                            params.set(key, rs)
+                        } else when ps != rs {
+                            ok = false
+                            break
+                        }
+                        si += (1 as u64)
+                    }
+                    when ok {
+                        return RouteMatch {
+                            matched: true,
+                            handler_id: self.routes[ri].handler_id,
+                            params: params,
+                        }
+                    }
+                }
+            }
+            ri += (1 as u64)
+        }
+        return RouteMatch {
+            matched: false,
+            handler_id: 0 as u32,
+            params: map::StringMap::new(),
+        }
+    }
+}
+
+#[test]
+fun test_http_router_and_params() {
+    mut r := Router::new()
+    r.get("/health", 1 as u32)
+    r.get("/users/:id/blocks/:chunk", 2 as u32)
+    r.post("/users", 3 as u32)
+
+    req1 := http::parse_request(String("GET /users/42/blocks/7_3 HTTP/1.1\r\nHost: localhost\r\n\r\n")).unwrap()
+    m1 := r.resolve(&req1)
+    assert(m1.matched)
+    assert(m1.handler_id == (2 as u32))
+    assert(m1.params.get("id").unwrap() == "42")
+    assert(m1.params.get("chunk").unwrap() == "7_3")
+
+    req2 := http::parse_request(String("DELETE /health HTTP/1.1\r\nHost: localhost\r\n\r\n")).unwrap()
+    m2 := r.resolve(&req2)
+    assert(!m2.matched)
+}
