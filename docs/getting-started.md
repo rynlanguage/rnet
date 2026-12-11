@@ -8,7 +8,7 @@ Add `rnet` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rnet: "0.2.0"
+  rnet: "0.2.1"
 ```
 
 ## Available Modules
