@@ -10,7 +10,7 @@ Add `rnet` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rnet: "0.2.1"
+  rnet: "0.2.2"
 ```
 
 ## Modules
@@ -193,11 +193,11 @@ fun main() {
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md)
-- [TCP & UDP](docs/tcp-udp.md)
-- [TLS & HTTPS](docs/tls-https.md)
-- [HTTP & Router](docs/http-router.md)
-- [WebSocket](docs/websocket.md)
+- [Getting Started](https://github.com/rynlanguage/rnet/blob/main/docs/getting-started.md)
+- [TCP & UDP](https://github.com/rynlanguage/rnet/blob/main/docs/tcp-udp.md)
+- [TLS & HTTPS](https://github.com/rynlanguage/rnet/blob/main/docs/tls-https.md)
+- [HTTP & Router](https://github.com/rynlanguage/rnet/blob/main/docs/http-router.md)
+- [WebSocket](https://github.com/rynlanguage/rnet/blob/main/docs/websocket.md)
 
 ## License
 

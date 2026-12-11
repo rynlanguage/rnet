@@ -8,7 +8,7 @@ Add `rnet` to your `ryn.yaml`:
 
 ```yaml
 dependencies:
-  rnet: "0.2.1"
+  rnet: "0.2.2"
 ```
 
 ## Available Modules
@@ -24,7 +24,7 @@ dependencies:
 
 ## Guides
 
-- [TCP & UDP](tcp-udp.md)
-- [TLS & HTTPS](tls-https.md)
-- [HTTP & Router](http-router.md)
-- [WebSocket](websocket.md)
+- **TCP & UDP** (`tcp-udp.md`)
+- **TLS & HTTPS** (`tls-https.md`)
+- **HTTP & Router** (`http-router.md`)
+- **WebSocket** (`websocket.md`)
