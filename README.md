@@ -191,6 +191,14 @@ fun main() {
 - `http::parse_request(raw: String) -> Result<Request, String>` / `http::parse_response(raw: String) -> Result<Response, String>`
 - `Url::parse(raw: str) -> Url`
 
+## Documentation
+
+- [Getting Started](docs/getting-started.md)
+- [TCP & UDP](docs/tcp-udp.md)
+- [TLS & HTTPS](docs/tls-https.md)
+- [HTTP & Router](docs/http-router.md)
+- [WebSocket](docs/websocket.md)
+
 ## License
 
 Licensed under the [Mozilla Public License 2.0 (MPL-2.0)](LICENSE).
